@@ -11,7 +11,9 @@ from dotenv import load_dotenv
 from web3 import Web3
 
 from aave_reader import AaveReader
-from risk import (apply_shock, drop_to_liquidation, health_factor, hf_curve,
+from dataclasses import asdict
+
+from risk import (Reserve, apply_shock, drop_to_liquidation, health_factor, hf_curve,
                   is_stable, liquidation_price, simulate_liquidation)
 
 load_dotenv()
@@ -28,8 +30,13 @@ def get_reader():
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load_position(addr):
+    """Cached as plain dicts/lists only: caching custom classes breaks when
+    Streamlit reloads a changed module (old vs. new class object)."""
     r = get_reader()
-    return r.account_summary(addr), r.position(addr)
+    summary = {k: (v if isinstance(v, (str, float, type(None))) else
+                   int(v) if isinstance(v, int) else float(v))
+               for k, v in r.account_summary(addr).items()}
+    return summary, [asdict(x) for x in r.position(addr)]
 
 
 def hf_color(hf):
@@ -55,7 +62,8 @@ if not Web3.is_address(addr.strip()):
 addr = Web3.to_checksum_address(addr.strip())
 with st.spinner("Reading the position from Ethereum..."):
     try:
-        summary, pos = load_position(addr)
+        summary, rows = load_position(addr)
+        pos = [Reserve(**x) for x in rows]
     except Exception as e:
         st.error(f"Couldn't read this address from the RPC node: {e}")
         st.stop()
