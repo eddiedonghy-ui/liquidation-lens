@@ -2,6 +2,8 @@
 
 Run:  uv run streamlit run app.py
 """
+from datetime import datetime, timezone
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -92,6 +94,41 @@ st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 st.caption("Each row moves one asset's price and holds the others fixed. "
            "Prices are the Aave oracle prices that decide liquidation, not exchange prices.")
 
+# ---------------------------------------------------------------- oracle panel
+@st.cache_data(ttl=60, show_spinner=False)
+def load_oracles(symbols):
+    r = get_reader()
+    out = []
+    for s in symbols:
+        try:
+            out.append(r.oracle_info(s))
+        except Exception:
+            out.append({"asset": s, "source": "", "description": "unavailable", "updated_at": None})
+    return out
+
+
+st.subheader("Which oracle decides it")
+now = datetime.now(timezone.utc)
+orows = []
+for o in load_oracles(tuple(r.symbol for r in pos)):
+    ts = datetime.fromtimestamp(o["updated_at"], timezone.utc) if o["updated_at"] else None
+    age = (now - ts).total_seconds() / 60 if ts else None
+    orows.append({
+        "Asset": o["asset"],
+        "Price source": o["description"] or "\u2014",
+        "Underlying Chainlink feed": o.get("underlying_description") or ("\u2014" if not o.get("underlying") else o["underlying"][:10] + "\u2026"),
+        "Contract": f"https://etherscan.io/address/{o['source']}" if o["source"] else None,
+        "Last price update (UTC)": ts.strftime("%Y-%m-%d %H:%M") if ts else "\u2014",
+        "Minutes ago": f"{age:,.0f}" if age is not None else "\u2014",
+    })
+st.dataframe(pd.DataFrame(orows), hide_index=True, width="stretch",
+             column_config={"Contract": st.column_config.LinkColumn(display_text="View on Etherscan")})
+st.caption("Aave liquidates on this on-chain price, not the price on an exchange screen. "
+           "Chainlink only pushes a new price when it moves past a set threshold or a heartbeat "
+           "interval passes, so the on-chain price can lag the market in a fast crash. "
+           "Liquidation bots watch for each update and race to act on it; for many assets Aave now "
+           "auctions that first slot through Chainlink SVR and keeps part of the proceeds.")
+
 # ---------------------------------------------------------------- stress test
 st.subheader("Stress test")
 volatile = [r.symbol for r in pos if not is_stable(r.symbol)]
@@ -136,7 +173,7 @@ with right:
     curve = hf_curve(base, group, [x / 100 for x in xs])
 
     fig = go.Figure()
-    fig.add_hrect(y0=0, y1=1, fillcolor=RED, opacity=0.08, line_width=0)
+    fig.add_hrect(y0=-1, y1=1, fillcolor=RED, opacity=0.08, line_width=0)
     fig.add_hline(y=1, line_color=RED, line_dash="dot",
                   annotation_text="Liquidation line", annotation_position="bottom right")
     fig.add_trace(go.Scatter(x=xs, y=curve, mode="lines", line=dict(color=INK, width=2.5),
@@ -145,10 +182,14 @@ with right:
     fig.add_trace(go.Scatter(x=[now], y=[hf2], mode="markers",
                              marker=dict(color=hf_color(hf2), size=11),
                              hovertemplate="Current sliders: HF %{y:.3f}<extra></extra>"))
-    top = max(1.6, min(max(curve) * 1.05, 4))
+    if stable_axis:   # small moves: zoom the y-axis so the crossing is visible
+        pad = max((max(curve) - min(curve)) * 0.15, 0.01)
+        y_lo, top = min(min(curve), 1) - pad, max(max(curve), 1) + pad
+    else:
+        y_lo, top = 0, max(1.6, min(max(curve) * 1.05, 4))
     fig.update_layout(height=360, margin=dict(l=10, r=10, t=10, b=10), showlegend=False,
                       xaxis=dict(title=f"{choice} price move (%)", ticksuffix="%"),
-                      yaxis=dict(title="Health factor", range=[0, top]), plot_bgcolor="white")
+                      yaxis=dict(title="Health factor", range=[y_lo, top]), plot_bgcolor="white")
     st.plotly_chart(fig, width="stretch")
 
     names = ", ".join(group)

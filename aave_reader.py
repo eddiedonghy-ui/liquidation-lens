@@ -64,6 +64,21 @@ ABI_ORACLE = [
      "stateMutability": "view", "type": "function"},
 ]
 
+# Chainlink-style feed / Aave price adapter (all optional: wrapped in try/except)
+ABI_FEED = [
+    {"name": "description", "inputs": [], "outputs": [{"type": "string"}], "stateMutability": "view", "type": "function"},
+    {"name": "latestRoundData", "inputs": [],
+     "outputs": [{"name": "roundId", "type": "uint80"}, {"name": "answer", "type": "int256"},
+                 {"name": "startedAt", "type": "uint256"}, {"name": "updatedAt", "type": "uint256"},
+                 {"name": "answeredInRound", "type": "uint80"}],
+     "stateMutability": "view", "type": "function"},
+    # Aave price-cap adapters wrap a Chainlink feed; these getters expose it
+    {"name": "ASSET_TO_USD_AGGREGATOR", "inputs": [], "outputs": [{"type": "address"}],
+     "stateMutability": "view", "type": "function"},
+    {"name": "BASE_TO_USD_AGGREGATOR", "inputs": [], "outputs": [{"type": "address"}],
+     "stateMutability": "view", "type": "function"},
+]
+
 
 class AaveReader:
     def __init__(self, rpc_url=None):
@@ -132,3 +147,38 @@ class AaveReader:
         """Chainlink feed (or adapter) Aave uses for an asset."""
         asset = next(a for a, s in self.symbols.items() if s == symbol)
         return self.oracle.functions.getSourceOfAsset(asset).call()
+
+    def oracle_info(self, symbol):
+        """What Aave's oracle reads for this asset: source contract, its description,
+        and when its price last changed. Aave often wraps Chainlink feeds in adapters
+        (e.g. price caps, exchange-rate feeds), so every field is best-effort."""
+        src = self.oracle_source(symbol)
+        feed = self.w3.eth.contract(address=src, abi=ABI_FEED)
+        info = {"asset": symbol, "source": src, "description": "", "updated_at": None}
+        try:
+            info["description"] = feed.functions.description().call()
+        except Exception:
+            pass
+        info["underlying"] = None
+        try:
+            _, _, _, updated, _ = feed.functions.latestRoundData().call()
+            info["updated_at"] = updated or None   # some adapters return 0
+        except Exception:
+            pass
+        if info["updated_at"] is None:
+            # Price-cap adapter: follow it to the Chainlink feed it wraps
+            for getter in ("ASSET_TO_USD_AGGREGATOR", "BASE_TO_USD_AGGREGATOR"):
+                try:
+                    under = getattr(feed.functions, getter)().call()
+                    uf = self.w3.eth.contract(address=under, abi=ABI_FEED)
+                    _, _, _, updated, _ = uf.functions.latestRoundData().call()
+                    info["updated_at"] = updated or None
+                    info["underlying"] = under
+                    try:
+                        info["underlying_description"] = uf.functions.description().call()
+                    except Exception:
+                        pass
+                    break
+                except Exception:
+                    continue
+        return info
