@@ -118,7 +118,8 @@ def load_oracles(symbols):
 st.subheader("Which oracle decides it")
 now = datetime.now(timezone.utc)
 orows = []
-for o in load_oracles(tuple(r.symbol for r in pos)):
+oracles = load_oracles(tuple(r.symbol for r in pos))
+for o in oracles:
     ts = datetime.fromtimestamp(o["updated_at"], timezone.utc) if o["updated_at"] else None
     age = (now - ts).total_seconds() / 60 if ts else None
     orows.append({
@@ -138,22 +139,30 @@ st.caption("Aave liquidates on this on-chain price, not the price on an exchange
            "auctions that first slot through Chainlink SVR and keeps part of the proceeds.")
 
 # ---------------------------------------------------------------- stress test
-st.subheader("Stress test")
-volatile = [r.symbol for r in pos if not is_stable(r.symbol)]
-stables = [r.symbol for r in pos if is_stable(r.symbol)]
-shocks = {}
+# Sliders move PRICE FEEDS, not assets: when Aave prices two assets off the same
+# Chainlink feed (e.g. USDe off USDT/USD), a move in that feed moves both.
+feeds = {}
+for o in oracles:
+    key = o.get("underlying") or o.get("source") or o["asset"]
+    label = (o.get("underlying_description") or o.get("description") or o["asset"]).replace("Capped ", "")
+    feeds.setdefault(key, {"label": label, "assets": []})["assets"].append(o["asset"])
+size = {r.symbol: (r.collateral + r.debt) * r.price for r in pos}
+flist = sorted(feeds.values(), key=lambda f: -sum(size.get(a, 0) for a in f["assets"]))
 
+st.subheader("Stress test")
+st.caption("Each slider moves one Chainlink price feed. Assets that Aave prices off the same feed move together.")
+shocks = {}
 left, right = st.columns([1, 2])
 with left:
-    if volatile:
-        move = st.slider(f"Move {', '.join(volatile)} together", -60, 30, 0, format="%d%%")
-        for s in volatile:
-            shocks[s] = 1 + move / 100
-    if stables:
-        st.write("Stablecoin depeg")
-        for s in stables:
-            d = st.slider(s, -10.0, 2.0, 0.0, 0.5, format="%.1f%%", key=f"peg_{s}")
-            shocks[s] = 1 + d / 100
+    for f in flist:
+        name = f"{f['label']} feed  \u00B7  prices {', '.join(f['assets'])}"
+        key = "feed_" + "_".join(f["assets"])
+        if all(is_stable(a) for a in f["assets"]):
+            d = st.slider(name, -10.0, 2.0, 0.0, 0.5, format="%.1f%%", key=key)
+        else:
+            d = st.slider(name, -60, 30, 0, format="%d%%", key=key)
+        for a in f["assets"]:
+            shocks[a] = 1 + d / 100
 
     shocked = apply_shock(pos, shocks)
     hf2 = health_factor(shocked)
@@ -161,15 +170,9 @@ with left:
                 f"<span style='color:{hf_color(hf2)};font-weight:600;font-size:1.4rem'>{hf2:.3f}</span>",
                 unsafe_allow_html=True)
 
-# What to put on the chart's x-axis: one collateral asset (or all volatile collateral together),
-# with every other asset held at its slider value.
-collateral = sorted([r for r in pos if r.collateral > 0], key=lambda r: -r.collateral * r.price)
-options = {}
-vol_coll = [r.symbol for r in collateral if not is_stable(r.symbol)]
-if len(vol_coll) > 1:
-    options["All volatile collateral together"] = vol_coll
-for r in collateral:
-    options[r.symbol] = [r.symbol]
+# Chart x-axis: one price feed that prices some collateral; everything else held at its slider value.
+coll_syms = {r.symbol for r in pos if r.collateral > 0}
+options = {f"{f['label']} feed": f["assets"] for f in flist if coll_syms & set(f["assets"])}
 
 with right:
     choice = st.selectbox("Chart the health factor against", list(options))
@@ -200,7 +203,7 @@ with right:
                       yaxis=dict(title="Health factor", range=[y_lo, top]), plot_bgcolor="white")
     st.plotly_chart(fig, width="stretch")
 
-    names = ", ".join(group)
+    names = f"the {choice}"
     cliff = drop_to_liquidation(base, group)
     if cliff is None:
         st.caption(f"With the other sliders where they are, no drop in {names} alone triggers liquidation.")
